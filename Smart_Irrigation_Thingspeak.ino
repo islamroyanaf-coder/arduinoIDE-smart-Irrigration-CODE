@@ -9,7 +9,7 @@
 #define SOIL_PIN        34   // Analog input pin (ADC1)
 #define DHTPIN          4    // Digital pin for DHT11 / DHT22
 #define DHTTYPE         DHT11
-#define FLOW_PIN        27   // Interrupt pin for Flow Sensor (e.g. YF-S201)
+#define FLOW_PIN        27   // Interrupt pin for YFS401 Flow Sensor
 #define PUMP_PIN        26   // Relay control pin for Pump
 
 // Relay configuration: Most 5V relay modules are ACTIVE-LOW
@@ -31,7 +31,7 @@ const char* ap_password = "12345678";
 unsigned long channelID = 3521768;
 const char* writeAPIKey = "2Z7N8Q6R030OFF3H";
 
-// [IMPORTANT] Replace with your ThingSpeak READ API Key (Found under: Channel -> API Keys -> Read API Keys)
+// [IMPORTANT] ThingSpeak READ API Key
 const char* readAPIKey = "LPNRWPA78YIHQBIH";
 
 // ThingSpeak Fields Mapping:
@@ -40,22 +40,37 @@ const char* readAPIKey = "LPNRWPA78YIHQBIH";
 // Field 3: Humidity (%)
 // Field 4: Flow Rate (L/min)
 // Field 5: Total Water (L)
-// Field 6: Pump Status (1 = ON, 0 = OFF) -> Tracks actual pump status (as shown in your chart)
-// Field 7: Control Mode (1 = AUTO, 0 = MANUAL)
-// Field 8: Remote Command from User (1 = Pump ON, 0 = Pump OFF, 2 = Switch to AUTO)
+// Field 6: Pump Status (1 = ON, 0 = OFF)
+// Field 7: Soil Sensor Raw ADC (1172 = Wet, 2650 = Dry)
+// Field 8: Remote Command / Target Dose Pulses
 const unsigned int COMMAND_FIELD = 8;
 
 // ==========================================
-// 3. CALIBRATION & THRESHOLDS
+// 3. CALIBRATION & PRECISION DOSE SETTINGS
 // ==========================================
 const int DRY_VALUE = 2650;  // Raw ADC value for 0% moisture
 const int WET_VALUE = 1172;  // Raw ADC value for 100% moisture
 
-const int SOIL_DRY_THRESHOLD = 30; // In AUTO mode: Pump turns ON below this %
-const int SOIL_WET_THRESHOLD = 65; // In AUTO mode: Pump turns OFF above this %
+const int SOIL_DRY_THRESHOLD = 30; // In AUTO mode: Trigger dose below this %
 
-// Flow sensor calibration factor (7.5 pulses per sec = 1 L/min for YF-S201)
-const float flowCalibrationFactor = 7.5;
+// YFS401 Flow sensor calibration factor:
+// 5.88 pulses per mL (5,880 pulses per Liter)
+const float flowCalibrationFactor = 5.88;
+
+// Precision Dosing State
+volatile unsigned long dosePulseCounter = 0;
+volatile unsigned long targetDosePulses = 882; // Default: 150 mL (Tomato Seedling)
+volatile bool isDosingActive = false;
+volatile unsigned long lastFlowInterruptMicros = 0; // Debounce filter against relay/motor noise
+unsigned long doseStartTime = 0;                    // Safety cutoff timer
+
+// Dose & Soak Cooldown: 15 seconds soak period between auto doses
+unsigned long lastDoseTime = 0;
+const unsigned long soakInterval = 15000; // 15 seconds in milliseconds
+
+// ThingSpeak Remote Command Coordination
+unsigned long lastCommandTime = 0;
+bool needToClearCommand = false;
 
 // ==========================================
 // 4. GLOBAL OBJECTS & STATE
@@ -85,7 +100,7 @@ unsigned long lastLogTime = 0;
 const unsigned long logInterval = 5000; // Print Serial Monitor log every 5 seconds
 
 // ThingSpeak Free Tier requires 15 seconds between requests.
-// We alternate: Read Remote Command -> Wait 15s -> Upload Data -> Wait 15s -> Repeat.
+// Alternates: Read Remote Command -> Wait 15s -> Upload Data -> Wait 15s.
 unsigned long lastThingSpeakTime = 0;
 const unsigned long thingspeakInterval = 15000; // 15 seconds
 enum ThingSpeakStep { STEP_READ_COMMAND, STEP_UPLOAD_DATA };
@@ -95,10 +110,25 @@ String thingspeakStatus = "NOT UPLOADED / FAILED";
 int lastReceivedCommand = -1;
 
 // ==========================================
-// 5. INTERRUPT SERVICE ROUTINE FOR FLOW
+// 5. FLOW SENSOR INTERRUPT (PRECISION CUTOFF + DEBOUNCE)
 // ==========================================
 void IRAM_ATTR pulseCounter() {
-  pulseCount++;
+  unsigned long nowMicros = micros();
+  // Hardware debounce: Ignore electrical EMF / motor brush spikes faster than 1500 µs (~6.8 L/min max)
+  if (nowMicros - lastFlowInterruptMicros >= 1500) {
+    lastFlowInterruptMicros = nowMicros;
+    pulseCount++;
+    
+    // Instant hardware cutoff when target pulse limit is reached
+    if (isDosingActive) {
+      dosePulseCounter++;
+      if (dosePulseCounter >= targetDosePulses) {
+        digitalWrite(PUMP_PIN, RELAY_OFF);
+        pumpStatus = false;
+        isDosingActive = false;
+      }
+    }
+  }
 }
 
 // ==========================================
@@ -124,11 +154,19 @@ void setPump(bool state) {
   digitalWrite(PUMP_PIN, state ? RELAY_ON : RELAY_OFF);
 }
 
+void startDose(unsigned long pulses) {
+  targetDosePulses = pulses;
+  dosePulseCounter = 0;
+  isDosingActive = true;
+  doseStartTime = millis();
+  lastDoseTime = millis();
+  setPump(true);
+  Serial.printf(">>> DOSE STARTED: Target = %lu pulses (~%.1f mL)\n", pulses, pulses / flowCalibrationFactor);
+}
+
 // ==========================================
 // 7. REAL-TIME OFFLINE WEB DASHBOARD (192.168.4.1)
 // ==========================================
-
-// JSON API endpoint for live background polling
 void handleData() {
   String json = "{";
   json += "\"temp\":\"" + String(temperature, 2) + "\",";
@@ -138,32 +176,45 @@ void handleData() {
   json += "\"flow\":\"" + String(flowRate, 2) + "\",";
   json += "\"total\":\"" + String(totalWater, 3) + "\",";
   json += "\"pump\":\"" + String(pumpStatus ? "ON" : "OFF") + "\",";
-  json += "\"mode\":\"" + String(controlMode == AUTO ? "AUTO" : "MANUAL") + "\"";
+  json += "\"mode\":\"" + String(controlMode == AUTO ? "AUTO" : "MANUAL") + "\",";
+  json += "\"dosing\":" + String(isDosingActive ? "true" : "false") + ",";
+  json += "\"dose_pulses\":" + String(dosePulseCounter) + ",";
+  json += "\"target_pulses\":" + String(targetDosePulses);
   json += "}";
   server.send(200, "application/json", json);
+}
+
+void handleDose() {
+  if (server.hasArg("pulses")) {
+    unsigned long p = server.arg("pulses").toInt();
+    if (p > 0) {
+      startDose(p);
+      server.send(200, "application/json", "{\"success\":true,\"target_pulses\":" + String(p) + "}");
+      return;
+    }
+  }
+  server.send(400, "application/json", "{\"error\":\"Missing or invalid pulses parameter\"}");
 }
 
 void handleRoot() {
   String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'>";
   html += "<title>Smart Irrigation Control</title>";
   html += "<style>";
-  html += "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;text-align:center;background:#f0f2f5;margin:0;padding:20px;}";
-  html += ".card{background:#ffffff;padding:25px;margin:auto;max-width:420px;border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,0.08);}";
-  html += "h2{color:#1a1a1a;margin-top:0;}";
+  html += "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;text-align:center;background:#0b0f19;color:#f9fafb;margin:0;padding:20px;}";
+  html += ".card{background:#111827;padding:25px;margin:auto;max-width:420px;border-radius:14px;border:1px solid #1f2937;box-shadow:0 8px 24px rgba(0,0,0,0.4);}";
+  html += "h2{color:#10b981;margin-top:0;}";
   html += ".grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:20px 0;}";
-  html += ".box{background:#f8f9fa;padding:12px;border-radius:8px;border:1px solid #e9ecef;}";
-  html += ".box-label{font-size:12px;color:#6c757d;text-transform:uppercase;font-weight:bold;}";
-  html += ".box-value{font-size:20px;font-weight:bold;color:#212529;margin-top:4px;}";
-  html += ".status-row{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#f8f9fa;border-radius:8px;margin-bottom:10px;}";
-  html += ".badge{padding:6px 12px;border-radius:20px;font-size:14px;font-weight:bold;}";
-  html += ".badge-on{background:#d4edda;color:#155724;} .badge-off{background:#f8d7da;color:#721c24;}";
-  html += ".badge-auto{background:#cce5ff;color:#004085;} .badge-manual{background:#fff3cd;color:#856404;}";
-  html += ".btn{display:block;width:100%;padding:12px;margin:8px 0;color:white;border:none;border-radius:8px;font-size:16px;font-weight:bold;cursor:pointer;transition:0.2s;}";
-  html += ".btn-mode{background:#007bff;} .btn-on{background:#28a745;} .btn-off{background:#dc3545;}";
-  html += ".btn:active{opacity:0.8;}";
+  html += ".box{background:#1f2937;padding:12px;border-radius:8px;border:1px solid #374151;}";
+  html += ".box-label{font-size:11px;color:#9ca3af;text-transform:uppercase;font-weight:bold;}";
+  html += ".box-value{font-size:20px;font-weight:bold;color:#f9fafb;margin-top:4px;}";
+  html += ".status-row{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#1f2937;border-radius:8px;margin-bottom:10px;}";
+  html += ".badge{padding:6px 12px;border-radius:20px;font-size:13px;font-weight:bold;}";
+  html += ".badge-on{background:#065f46;color:#34d399;} .badge-off{background:#374151;color:#9ca3af;}";
+  html += ".badge-auto{background:#1e3a8a;color:#93c5fd;} .badge-manual{background:#78350f;color:#fde047;}";
+  html += ".btn{display:block;width:100%;padding:12px;margin:8px 0;color:white;border:none;border-radius:8px;font-size:15px;font-weight:bold;cursor:pointer;transition:0.2s;}";
+  html += ".btn-mode{background:#2563eb;} .btn-on{background:#10b981;} .btn-off{background:#ef4444;}";
   html += "</style>";
 
-  // Real-time JavaScript AJAX loop (Every 1.5 seconds)
   html += "<script>";
   html += "function updateLive() {";
   html += "  fetch('/data')";
@@ -176,7 +227,13 @@ void handleRoot() {
   html += "      document.getElementById('flow').innerText = d.flow + ' L/m';";
   html += "      document.getElementById('total').innerText = d.total + ' L';";
   html += "      let p = document.getElementById('pump');";
-  html += "      p.innerText = d.pump;";
+  html += "      if (d.dosing) {";
+  html += "        let curMl = (d.dose_pulses / 5.88).toFixed(0);";
+  html += "        let totMl = (d.target_pulses / 5.88).toFixed(0);";
+  html += "        p.innerText = 'DOSING: ' + curMl + ' / ' + totMl + ' mL (' + d.dose_pulses + ' p) 💦';";
+  html += "      } else {";
+  html += "        p.innerText = d.pump;";
+  html += "      }";
   html += "      p.className = 'badge ' + (d.pump === 'ON' ? 'badge-on' : 'badge-off');";
   html += "      let m = document.getElementById('mode');";
   html += "      m.innerText = d.mode;";
@@ -184,10 +241,8 @@ void handleRoot() {
   html += "      document.getElementById('manual-panel').style.display = (d.mode === 'MANUAL') ? 'block' : 'none';";
   html += "    }).catch(e => console.log(e));";
   html += "}";
-  html += "setInterval(updateLive, 1500);"; // Poll every 1.5s
-  html += "function sendAction(url) {";
-  html += "  fetch(url + '?ajax=1').then(() => updateLive());";
-  html += "}";
+  html += "setInterval(updateLive, 1500);";
+  html += "function sendAction(url) { fetch(url + '?ajax=1').then(() => updateLive()); }";
   html += "</script></head><body>";
 
   html += "<div class='card'>";
@@ -196,13 +251,13 @@ void handleRoot() {
   html += "<div class='grid'>";
   html += "  <div class='box'><div class='box-label'>Temperature</div><div id='temp' class='box-value'>" + String(temperature, 2) + " &deg;C</div></div>";
   html += "  <div class='box'><div class='box-label'>Humidity</div><div id='hum' class='box-value'>" + String(humidity, 2) + " %</div></div>";
-  html += "  <div class='box'><div class='box-label'>Soil Moisture</div><div id='moist' class='box-value'>" + String(soilMoisture) + " %</div><small style='color:#6c757d'>Raw: <span id='raw'>" + String(soilRaw) + "</span></small></div>";
+  html += "  <div class='box'><div class='box-label'>Soil Moisture</div><div id='moist' class='box-value'>" + String(soilMoisture) + " %</div><small style='color:#9ca3af'>Raw: <span id='raw'>" + String(soilRaw) + "</span></small></div>";
   html += "  <div class='box'><div class='box-label'>Flow Rate</div><div id='flow' class='box-value'>" + String(flowRate, 2) + " L/m</div></div>";
   html += "</div>";
 
-  html += "<div class='status-row'><span>Total Water Consumed:</span><strong id='total'>" + String(totalWater, 3) + " L</strong></div>";
+  html += "<div class='status-row'><span>Total Water:</span><strong id='total'>" + String(totalWater, 3) + " L</strong></div>";
   html += "<div class='status-row'><span>Pump State:</span><span id='pump' class='badge " + String(pumpStatus ? "badge-on" : "badge-off") + "'>" + (pumpStatus ? "ON" : "OFF") + "</span></div>";
-  html += "<div class='status-row'><span>System Mode:</span><span id='mode' class='badge " + String(controlMode == AUTO ? "badge-auto" : "badge-manual") + "'>" + (controlMode == AUTO ? "AUTO" : "MANUAL") + "</span></div>";
+  html += "<div class='status-row'><span>Mode:</span><span id='mode' class='badge " + String(controlMode == AUTO ? "badge-auto" : "badge-manual") + "'>" + (controlMode == AUTO ? "AUTO" : "MANUAL") + "</span></div>";
 
   html += "<button class='btn btn-mode' onclick=\"sendAction('/toggleMode')\">Switch Mode</button>";
 
@@ -217,32 +272,21 @@ void handleRoot() {
 
 void handleToggleMode() {
   controlMode = (controlMode == AUTO) ? MANUAL : AUTO;
-  if (server.hasArg("ajax")) {
-    server.send(200, "text/plain", "OK");
-  } else {
-    server.sendHeader("Location", "/");
-    server.send(303);
-  }
+  if (controlMode == AUTO) lastDoseTime = 0; // Immediate check of dry soil
+  if (server.hasArg("ajax")) server.send(200, "text/plain", "OK");
+  else { server.sendHeader("Location", "/"); server.send(303); }
 }
 
 void handlePumpOn() {
-  if (controlMode == MANUAL) setPump(true);
-  if (server.hasArg("ajax")) {
-    server.send(200, "text/plain", "OK");
-  } else {
-    server.sendHeader("Location", "/");
-    server.send(303);
-  }
+  if (controlMode == MANUAL) { isDosingActive = false; setPump(true); }
+  if (server.hasArg("ajax")) server.send(200, "text/plain", "OK");
+  else { server.sendHeader("Location", "/"); server.send(303); }
 }
 
 void handlePumpOff() {
-  if (controlMode == MANUAL) setPump(false);
-  if (server.hasArg("ajax")) {
-    server.send(200, "text/plain", "OK");
-  } else {
-    server.sendHeader("Location", "/");
-    server.send(303);
-  }
+  if (controlMode == MANUAL) { isDosingActive = false; setPump(false); }
+  if (server.hasArg("ajax")) server.send(200, "text/plain", "OK");
+  else { server.sendHeader("Location", "/"); server.send(303); }
 }
 
 // ==========================================
@@ -275,7 +319,8 @@ void setup() {
 
   // Setup Web Server routes
   server.on("/", handleRoot);
-  server.on("/data", handleData); // Live JSON streaming endpoint
+  server.on("/data", handleData);
+  server.on("/dose", handleDose); // Precision Dose trigger
   server.on("/toggleMode", handleToggleMode);
   server.on("/pumpOn", handlePumpOn);
   server.on("/pumpOff", handlePumpOff);
@@ -292,20 +337,40 @@ void loop() {
 
   unsigned long currentMillis = millis();
 
-  // -------- 1. CALCULATE WATER FLOW (Every 1 second) --------
+  // -------- 1. CALCULATE WATER FLOW (Every 1 second, Atomic) --------
   if (currentMillis - oldFlowTime >= 1000) {
-    detachInterrupt(digitalPinToInterrupt(FLOW_PIN));
+    noInterrupts();
+    unsigned long currentPulses = pulseCount;
+    pulseCount = 0;
+    interrupts();
 
     float durationSec = (currentMillis - oldFlowTime) / 1000.0;
-    flowRate = ((1000.0 / (currentMillis - oldFlowTime)) * pulseCount) / flowCalibrationFactor;
+    // YFS401: Pulses / (durationSec * 5.88 pulses/mL) * 60 mL/min -> L/min
+    flowRate = ((float)currentPulses / durationSec) / flowCalibrationFactor * (60.0 / 1000.0);
     
     // Accumulate total liters
-    float flowLitres = (flowRate / 60.0) * durationSec;
+    float flowLitres = (float)currentPulses / (flowCalibrationFactor * 1000.0);
     totalWater += flowLitres;
 
-    pulseCount = 0;
     oldFlowTime = currentMillis;
-    attachInterrupt(digitalPinToInterrupt(FLOW_PIN), pulseCounter, FALLING);
+  }
+
+  // Safety Cutoff: If pump has been dosing for > 45 seconds, force cutoff (pipe dry / sensor stuck)
+  if (isDosingActive && (currentMillis - doseStartTime >= 45000)) {
+    isDosingActive = false;
+    setPump(false);
+    Serial.println(">>> SAFETY CUTOFF: Dose active for 45s without reaching target pulses. Pump stopped.");
+  }
+
+  // Live Dose Progress Log: Prints every 500ms while pump is actively dosing
+  static unsigned long lastDoseProgressLog = 0;
+  if (isDosingActive && (currentMillis - lastDoseProgressLog >= 500)) {
+    lastDoseProgressLog = currentMillis;
+    Serial.printf(">>> DOSING WATER: %lu / %lu pulses (~%.1f / %.1f mL) | Current Flow: %.2f L/min\n",
+                  dosePulseCounter, targetDosePulses,
+                  dosePulseCounter / flowCalibrationFactor,
+                  targetDosePulses / flowCalibrationFactor,
+                  flowRate);
   }
 
   // -------- 2. SENSOR ACQUISITION --------
@@ -317,12 +382,22 @@ void loop() {
   if (!isnan(t)) temperature = t;
   if (!isnan(h)) humidity = h;
 
-  // -------- 3. AUTO IRRIGATION LOGIC --------
+  // -------- 3. DOSE & SOAK AUTO IRRIGATION LOGIC --------
   if (controlMode == AUTO) {
-    if (soilMoisture <= SOIL_DRY_THRESHOLD) {
-      setPump(true);
-    } else if (soilMoisture >= SOIL_WET_THRESHOLD) {
+    // If currently dosing, stop early if soil moisture hits wet threshold (>= 65%)
+    if (isDosingActive && soilMoisture >= 65) {
+      isDosingActive = false;
       setPump(false);
+      Serial.println(">>> AUTO: Soil Wet (>=65%). Stopping dose early.");
+    }
+
+    // Start a new dose: soil dry AND not currently dosing AND soak cooldown passed
+    if (!isDosingActive && soilMoisture <= SOIL_DRY_THRESHOLD) {
+      if (lastDoseTime == 0 || (currentMillis - lastDoseTime >= soakInterval)) {
+        Serial.printf(">>> AUTO: Soil Dry (%d%%). Dosing target %lu pulses (~%.1f mL)...\n",
+                      soilMoisture, targetDosePulses, targetDosePulses / flowCalibrationFactor);
+        startDose(targetDosePulses);
+      }
     }
   }
 
@@ -343,12 +418,14 @@ void loop() {
     Serial.println("WATER FLOW INFORMATION");
     Serial.printf("Flow Rate: %.2f L/min\n", flowRate);
     Serial.printf("Total Water: %.3f L\n", totalWater);
+    Serial.printf("Dosing Active: %s (Pulses: %lu / %lu)\n",
+                  isDosingActive ? "YES" : "NO", dosePulseCounter, targetDosePulses);
     Serial.println();
     Serial.println("PUMP INFORMATION");
     Serial.print("Pump Status: ");
     Serial.println(pumpStatus ? "ON" : "OFF");
     Serial.print("Control Mode: ");
-    Serial.println(controlMode == AUTO ? "AUTO" : "MANUAL");
+    Serial.println(controlMode == AUTO ? "AUTO (Dose & Soak)" : "MANUAL");
     Serial.println();
     Serial.println("NETWORK INFORMATION");
     Serial.print("Offline AP: ");
@@ -364,31 +441,47 @@ void loop() {
 
   // -------- 5. THINGSPEAK BI-DIRECTIONAL COMMUNICATION --------
   // Interleaved schedule: Read command -> wait 15s -> Upload data -> wait 15s.
-  // This guarantees full compliance with ThingSpeak's 15s rate limit without conflicts.
   if (currentMillis - lastThingSpeakTime >= thingspeakInterval) {
     lastThingSpeakTime = currentMillis;
 
     if (WiFi.status() == WL_CONNECTED) {
 
       if (nextStep == STEP_READ_COMMAND) {
-        // --- STEP A: READ REMOTE COMMAND (Field 8) ---
+        // --- STEP A: READ REMOTE COMMAND / TARGET DOSE (Field 8) ---
         int cmd = ThingSpeak.readIntField(channelID, COMMAND_FIELD, readAPIKey);
         int readStatus = ThingSpeak.getLastReadStatus();
 
         if (readStatus == 200) {
-          if (cmd != lastReceivedCommand) {
+          // Re-arm command if pump is idle and >= 20s elapsed since last execution
+          if (!isDosingActive && !pumpStatus && (currentMillis - lastCommandTime >= 20000)) {
+            lastReceivedCommand = -1;
+          }
+
+          if (cmd != lastReceivedCommand && cmd != 99 && cmd != -1) {
             lastReceivedCommand = cmd;
+            lastCommandTime = currentMillis;
+            needToClearCommand = true;
+
             if (cmd == 1) {
+              isDosingActive = false;
               controlMode = MANUAL;
               setPump(true);
-              Serial.println(">>> Remote Command Accepted: Pump ON (MANUAL)");
+              Serial.println(">>> Remote Command Accepted: Continuous Pump ON (MANUAL)");
             } else if (cmd == 0) {
+              isDosingActive = false;
               controlMode = MANUAL;
               setPump(false);
-              Serial.println(">>> Remote Command Accepted: Pump OFF (MANUAL)");
+              Serial.println(">>> Remote Command Accepted: Force Pump OFF (MANUAL)");
             } else if (cmd == 2) {
               controlMode = AUTO;
-              Serial.println(">>> Remote Command Accepted: Switched to AUTO Mode");
+              lastDoseTime = 0; // Reset soak cooldown so AUTO mode immediately evaluates dry soil
+              Serial.println(">>> Remote Command Accepted: Switched to AUTO Mode (Dose & Soak - Ready)");
+            } else if (cmd >= 100) {
+              // Targeted Pulse Count Dose (e.g. 823 pulses for Chili 140 mL)
+              // Updates targetDosePulses so subsequent auto cycles also use this crop's dose
+              targetDosePulses = cmd;
+              Serial.printf(">>> Remote Target Dose Received: %d pulses (~%.1f mL)\n", cmd, cmd / flowCalibrationFactor);
+              startDose(cmd);
             }
           }
         }
@@ -401,8 +494,14 @@ void loop() {
         ThingSpeak.setField(3, humidity);
         ThingSpeak.setField(4, flowRate);
         ThingSpeak.setField(5, totalWater);
-        ThingSpeak.setField(6, pumpStatus ? 1 : 0);          // Field 6 = Actual Pump Status (0/1)
-        ThingSpeak.setField(7, controlMode == AUTO ? 1 : 0); // Field 7 = Control Mode (1=AUTO, 0=MANUAL)
+        ThingSpeak.setField(6, pumpStatus ? 1 : 0);          // Field 6 = Pump Status (0/1)
+        ThingSpeak.setField(7, soilRaw);                     // Field 7 = Soil Sensor Raw ADC (1172=Wet, 2650=Dry)
+
+        // Reset Field 8 to 99 (IDLE) so the exact same command can be executed again
+        if (needToClearCommand) {
+          ThingSpeak.setField(8, 99);
+          needToClearCommand = false;
+        }
 
         int writeResponse = ThingSpeak.writeFields(channelID, writeAPIKey);
         if (writeResponse == 200) {
