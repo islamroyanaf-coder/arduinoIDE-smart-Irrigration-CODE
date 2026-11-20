@@ -113,19 +113,27 @@ int lastReceivedCommand = -1;
 // 5. FLOW SENSOR INTERRUPT (PRECISION CUTOFF + DEBOUNCE)
 // ==========================================
 void IRAM_ATTR pulseCounter() {
+  // 1. Physical gating: Water ONLY flows when the DC pump is actually powered ON
+  if (!pumpStatus && !isDosingActive) return;
+
   unsigned long nowMicros = micros();
-  // Hardware debounce: Ignore electrical EMF / motor brush spikes faster than 1500 µs (~6.8 L/min max)
-  if (nowMicros - lastFlowInterruptMicros >= 1500) {
-    lastFlowInterruptMicros = nowMicros;
-    pulseCount++;
-    
-    // Instant hardware cutoff when target pulse limit is reached
-    if (isDosingActive) {
-      dosePulseCounter++;
-      if (dosePulseCounter >= targetDosePulses) {
-        digitalWrite(PUMP_PIN, RELAY_OFF);
-        pumpStatus = false;
-        isDosingActive = false;
+  // 2. Tuned for DC 3V-6V Mini Submersible Pump (1.33 to 2.0 L/min):
+  // Real water pulses arrive every 5.1 ms to 7.7 ms.
+  // A 3500 µs filter cleanly allows up to 2.91 L/min while rejecting 100% of brush noise.
+  if (nowMicros - lastFlowInterruptMicros >= 3500) {
+    // 3. Glitch Filter: Motor brush micro-arcs vanish in <1 µs. Real Hall turbine holds pin LOW for >2 ms.
+    if (digitalRead(FLOW_PIN) == LOW) {
+      lastFlowInterruptMicros = nowMicros;
+      pulseCount++;
+      
+      // Instant hardware cutoff when target pulse limit is reached
+      if (isDosingActive) {
+        dosePulseCounter++;
+        if (dosePulseCounter >= targetDosePulses) {
+          digitalWrite(PUMP_PIN, RELAY_OFF);
+          pumpStatus = false;
+          isDosingActive = false;
+        }
       }
     }
   }
@@ -345,12 +353,18 @@ void loop() {
     interrupts();
 
     float durationSec = (currentMillis - oldFlowTime) / 1000.0;
-    // YFS401: Pulses / (durationSec * 5.88 pulses/mL) * 60 mL/min -> L/min
-    flowRate = ((float)currentPulses / durationSec) / flowCalibrationFactor * (60.0 / 1000.0);
     
-    // Accumulate total liters
-    float flowLitres = (float)currentPulses / (flowCalibrationFactor * 1000.0);
-    totalWater += flowLitres;
+    // Physical Gate: Water can only flow if the pump is actually running
+    if (pumpStatus || isDosingActive) {
+      // YFS401: Pulses / (durationSec * 5.88 pulses/mL) * 60 mL/min -> L/min
+      flowRate = ((float)currentPulses / durationSec) / flowCalibrationFactor * (60.0 / 1000.0);
+      
+      // Accumulate total liters
+      float flowLitres = (float)currentPulses / (flowCalibrationFactor * 1000.0);
+      totalWater += flowLitres;
+    } else {
+      flowRate = 0.00; // Pump is OFF -> Flow rate is 0.00 L/min (eliminates floating pin noise)
+    }
 
     oldFlowTime = currentMillis;
   }
